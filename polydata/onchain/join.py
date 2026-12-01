@@ -2,8 +2,8 @@
 
 Per pre-registered protocol (docs/preregistration_2c.md):
 - Match unit: (token_id, block_number, exact price).
-- On-chain aggregation: group by `tx_hash`, volume-weighted price if
-  multiple logs in same tx at different prices, sum size across legs.
+- On-chain aggregation: group by transaction and active token, with
+  volume-weighted price and one contribution per maker execution.
 - Inferred is already block-aggregated by `aggregate_trades_to_blocks`.
 - A block-bucket with >=1 on-chain tx AND >=1 inferred trade = 1 TP.
 - FP: inferred bucket with no on-chain tx at same (block, token, price).
@@ -15,119 +15,137 @@ Price is required EXACT (after USDC/token 6-decimal normalization).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import polars as pl
 
 USDC_ASSET_ID = 0
 SCALE = 10**6
+# The two Polygon CTF Exchange V1 deployments share the OrderFilled ABI.
+V1_EXCHANGES = (
+    "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+    "0xc5d563a36ae78145c45a50134d48a1215220f80a",
+)
+_TX_KEY = ["block_number", "tx_hash"]
+_TRADE_SCHEMA = {
+    "block_number": pl.UInt64, "tx_hash": pl.Utf8, "token_id": pl.Utf8,
+    "price": pl.Float64, "size": pl.Float64, "sign": pl.Int8,
+}
 
 
 def decode_fill_to_trade(fill: dict) -> dict:
+    """Decode one native fill. A taker summary quotes the active order itself.
+
+    The summary ratio can include surplus or pre-refund amounts. To measure
+    executions, use an aggregator with the maker fills as well.
+    """
     mid = int(fill["maker_asset_id"])
     tid = int(fill["taker_asset_id"])
     m_amt = int(fill["maker_amount_filled"])
     t_amt = int(fill["taker_amount_filled"])
-    if tid == USDC_ASSET_ID and m_amt > 0:
-        return {"block_number": fill["block_number"], "tx_hash": fill["tx_hash"],
-                "token_id": str(mid),
-                "price": (t_amt / SCALE) / (m_amt / SCALE),
-                "size": m_amt / SCALE, "sign": 1}
-    if mid == USDC_ASSET_ID and t_amt > 0:
-        return {"block_number": fill["block_number"], "tx_hash": fill["tx_hash"],
-                "token_id": str(tid),
-                "price": (m_amt / SCALE) / (t_amt / SCALE),
-                "size": t_amt / SCALE, "sign": -1}
-    return {"block_number": fill["block_number"], "tx_hash": fill["tx_hash"],
-            "token_id": str(mid), "price": float("nan"),
-            "size": 0.0, "sign": 0}
+    summary = (fill.get("taker") or "").lower() in V1_EXCHANGES
+    if tid == USDC_ASSET_ID and mid != USDC_ASSET_ID and m_amt > 0:
+        token_id, collateral, shares, sign = mid, t_amt, m_amt, 1
+    elif mid == USDC_ASSET_ID and tid != USDC_ASSET_ID and t_amt > 0:
+        token_id, collateral, shares, sign = tid, m_amt, t_amt, -1
+    else:
+        token_id, collateral, shares, sign = mid, 0, 0, 0
+    return {
+        "block_number": fill["block_number"], "tx_hash": fill["tx_hash"],
+        "token_id": str(token_id),
+        "price": (collateral / SCALE) / (shares / SCALE) if shares else float("nan"),
+        "size": shares / SCALE, "sign": -sign if summary else sign,
+    }
 
 
 def aggregate_onchain_by_block_tx(fills: list[dict]) -> pl.DataFrame:
-    decoded = [decode_fill_to_trade(f) for f in fills]
-    decoded = [d for d in decoded if d["sign"] != 0]
-    if not decoded:
-        return pl.DataFrame(schema={
-            "block_number": pl.UInt64, "tx_hash": pl.Utf8, "token_id": pl.Utf8,
-            "price": pl.Float64, "size": pl.Float64, "sign": pl.Int8,
-        })
-    df = pl.DataFrame(decoded, schema={
-        "block_number": pl.UInt64, "tx_hash": pl.Utf8, "token_id": pl.Utf8,
-        "price": pl.Float64, "size": pl.Float64, "sign": pl.Int8,
-    })
-    return (
-        df
-        .with_columns((pl.col("price") * pl.col("size")).alias("_pv"))
-        .group_by(["block_number", "tx_hash", "token_id", "sign"])
-        .agg([
-            pl.col("size").sum().alias("size"),
-            (pl.col("_pv").sum() / pl.col("size").sum()).alias("price"),
-        ])
-        .select(["block_number", "tx_hash", "token_id", "price", "size", "sign"])
+    raw = [{**fill, **{field: str(fill[field]) for field in (
+        "maker_asset_id", "taker_asset_id", "maker_amount_filled", "taker_amount_filled",
+    )}} for fill in fills]
+    return aggregate_onchain_df(pl.DataFrame(raw))
+
+
+def _maker_executions(decoded: pl.DataFrame) -> pl.DataFrame:
+    """Use the next same-participant summary inside each ordered V1 transaction."""
+    by = [*_TX_KEY, "_participant"]
+    is_summary = pl.col("taker").str.to_lowercase().is_in(V1_EXCHANGES).fill_null(False)
+    summaries = decoded.filter(is_summary)
+    if summaries.is_empty():
+        return decoded
+    active = summaries.select(
+        *_TX_KEY,
+        pl.col("maker").str.to_lowercase().alias("_participant"),
+        pl.col("log_index").alias("_summary_index"),
+        pl.col("token_id").alias("_active_token"),
+        (-pl.col("sign")).alias("_active_sign"),
+    )
+    legs = decoded.filter(~is_summary).with_columns(
+        pl.col("taker").str.to_lowercase().alias("_participant"),
+    ).sort("log_index").join_asof(
+        active.sort("_summary_index"), left_on="log_index", right_on="_summary_index",
+        by=by, strategy="forward", allow_exact_matches=False, check_sortedness=False,
+    )
+    # The exchange validates that same-side orders match complementary tokens.
+    # Express that leg in the active token: a share of X costs 1 - price(other X).
+    complement = (pl.col("token_id") != pl.col("_active_token")) & (
+        pl.col("sign") == -pl.col("_active_sign")
+    )
+    return legs.with_columns(
+        pl.when(complement).then(pl.col("_active_token")).otherwise(pl.col("token_id"))
+          .alias("token_id"),
+        pl.when(complement).then(pl.col("_active_sign")).otherwise(pl.col("sign"))
+          .alias("sign"),
+        pl.when(complement).then(pl.col("_shares") - pl.col("_collateral"))
+          .otherwise(pl.col("_collateral")).alias("_collateral"),
     )
 
 
 def aggregate_onchain_df(raw: pl.DataFrame) -> pl.DataFrame:
-    """Polars-native variant avoiding Python-level iteration.
+    """Aggregate V1 maker executions by block, tx, active token and sign.
 
-    Accepts the raw scraper-schema DataFrame (hex-string asset_id /
-    amount_filled columns), decodes buyer/seller sign + price + size via
-    vectorized expressions, filters out split-fills (sign=0), and
-    aggregates by (block, tx, token, sign) with volume-weighted price.
+    Pass complete transactions in the scraper schema. For matchOrders, each
+    resting fill supplies the quantity and price, projected into the active
+    order's token for mint/merge. Its summary supplies orientation only. Direct
+    fillOrder rows retain their native token and direction. Address-less rows
+    retain the original asset-only interpretation.
     """
-    schema = {
-        "block_number": pl.UInt64, "tx_hash": pl.Utf8, "token_id": pl.Utf8,
-        "price": pl.Float64, "size": pl.Float64, "sign": pl.Int8,
-    }
-    if raw.height == 0:
-        return pl.DataFrame(schema=schema)
+    if raw.is_empty():
+        return pl.DataFrame(schema=_TRADE_SCHEMA)
+    maker_usdc = pl.col("maker_asset_id") == "0"
+    taker_usdc = pl.col("taker_asset_id") == "0"
+    maker_amount = pl.col("maker_amount_filled").cast(pl.Float64)
+    taker_amount = pl.col("taker_amount_filled").cast(pl.Float64)
+    decoded = raw.filter(maker_usdc != taker_usdc).with_columns(
+        pl.when(taker_usdc).then(1).otherwise(-1).cast(pl.Int8).alias("sign"),
+        pl.when(taker_usdc).then(pl.col("maker_asset_id"))
+          .otherwise(pl.col("taker_asset_id")).alias("token_id"),
+        pl.when(taker_usdc).then(maker_amount).otherwise(taker_amount).alias("_shares"),
+        pl.when(taker_usdc).then(taker_amount).otherwise(maker_amount).alias("_collateral"),
+    ).filter(pl.col("_shares") > 0)
+    if {"maker", "taker", "log_index"}.issubset(raw.columns):
+        decoded = _maker_executions(decoded)
     s = float(SCALE)
-    decoded = (
-        raw
-        .with_columns([
-            pl.col("maker_amount_filled").cast(pl.Float64),
-            pl.col("taker_amount_filled").cast(pl.Float64),
-        ])
-        .with_columns([
-            pl.when(pl.col("taker_asset_id") == "0")
-              .then(pl.lit(1, dtype=pl.Int8))
-              .when(pl.col("maker_asset_id") == "0")
-              .then(pl.lit(-1, dtype=pl.Int8))
-              .otherwise(pl.lit(0, dtype=pl.Int8))
-              .alias("sign"),
-            pl.when(pl.col("taker_asset_id") == "0")
-              .then(pl.col("maker_asset_id"))
-              .when(pl.col("maker_asset_id") == "0")
-              .then(pl.col("taker_asset_id"))
-              .otherwise(pl.col("maker_asset_id"))
-              .alias("token_id"),
-            pl.when(pl.col("taker_asset_id") == "0")
-              .then((pl.col("taker_amount_filled") / s)
-                    / (pl.col("maker_amount_filled") / s))
-              .when(pl.col("maker_asset_id") == "0")
-              .then((pl.col("maker_amount_filled") / s)
-                    / (pl.col("taker_amount_filled") / s))
-              .otherwise(pl.lit(float("nan")))
-              .alias("price"),
-            pl.when(pl.col("taker_asset_id") == "0")
-              .then(pl.col("maker_amount_filled") / s)
-              .when(pl.col("maker_asset_id") == "0")
-              .then(pl.col("taker_amount_filled") / s)
-              .otherwise(pl.lit(0.0))
-              .alias("size"),
-        ])
-        .filter(pl.col("sign") != 0)
-        .select(["block_number", "tx_hash", "token_id", "price", "size", "sign"])
-    )
     return (
-        decoded
-        .with_columns((pl.col("price") * pl.col("size")).alias("_pv"))
-        .group_by(["block_number", "tx_hash", "token_id", "sign"])
-        .agg([
-            pl.col("size").sum().alias("size"),
-            (pl.col("_pv").sum() / pl.col("size").sum()).alias("price"),
-        ])
-        .select(["block_number", "tx_hash", "token_id", "price", "size", "sign"])
+        decoded.with_columns(
+            (pl.col("_shares") / s).alias("size"),
+            (pl.col("_collateral") / s).alias("_value"),
+        )
+        .group_by([*_TX_KEY, "token_id", "sign"])
+        .agg(
+            pl.col("size").sum(),
+            (pl.col("_value").sum() / pl.col("size").sum()).alias("price"),
+        )
+        .select(pl.col(k).cast(v) for k, v in _TRADE_SCHEMA.items())
     )
+
+
+def load_onchain_token_fills(files: list[Path], token_ids: list[str]) -> pl.DataFrame:
+    """Load complete V1 transactions touching any of the requested tokens."""
+    raw = pl.scan_parquet(files)
+    transactions = raw.filter(
+        pl.col("maker_asset_id").is_in(token_ids) | pl.col("taker_asset_id").is_in(token_ids)
+    ).select(_TX_KEY).unique()
+    return raw.join(transactions, on=_TX_KEY, how="semi").collect(engine="streaming")
 
 
 @dataclass(frozen=True)

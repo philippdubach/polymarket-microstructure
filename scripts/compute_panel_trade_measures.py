@@ -24,7 +24,7 @@ from polydata.events import parse_event
 from polydata.measures.effective import effective_spread, realized_spread
 from polydata.measures.impact import amihud_illiquidity, kyle_lambda
 from polydata.measures.spread_est import abdi_ranaldo_spread, roll_implied_spread
-from polydata.onchain.join import aggregate_onchain_df
+from polydata.onchain.join import aggregate_onchain_df, load_onchain_token_fills
 from polydata.onchain.rpc import PolygonRpcClient
 from polydata.onchain.token_map import load_token_map
 from polydata.paths import parquet_files
@@ -135,15 +135,8 @@ def _load_panel_onchain(
 ) -> pl.DataFrame:
     """Single streaming-scan load for all panel YES tokens."""
     files = sorted(Path("data/onchain_fills").glob("order_filled_*.parquet"))
-    raw = (
-        pl.scan_parquet(files)
-        .filter(
-            pl.col("maker_asset_id").is_in(yes_tokens)
-            | pl.col("taker_asset_id").is_in(yes_tokens)
-        )
-        .collect(engine="streaming")
-    )
-    agg = aggregate_onchain_df(raw)
+    raw = load_onchain_token_fills(files, yes_tokens)
+    agg = aggregate_onchain_df(raw).filter(pl.col("token_id").is_in(yes_tokens))
     if agg.height == 0:
         return agg.with_columns(pl.lit(None).cast(pl.Datetime("us", "UTC")).alias("t"))
     anchor_raw = agg["block_number"].min()

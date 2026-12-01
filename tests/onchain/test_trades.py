@@ -249,3 +249,38 @@ def test_attach_pre_trade_mid_uses_latest_sample_at_or_before_trade():
     assert "mid_at_trade" in out.columns
     # t+2s → latest sample at/before is t0 → mid = (0.49+0.51)/2 = 0.50
     assert abs(out["mid_at_trade"][0] - 0.50) < 1e-9
+
+
+
+def test_panel_loader_preserves_complementary_legs_before_token_filter(tmp_path, monkeypatch):
+    from scripts import compute_panel_trade_measures as panel
+
+    # One active SELL of 100 token 111 shares, executed in 80 merge and 20
+    # direct shares. The merge leg's resting order is in complementary token 222.
+    exchange = "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e"
+    taker = "0x" + "c" * 40
+    fills = [
+        dict(_fill(100, 222, 0, 80 * 10**6, 32 * 10**6), log_index=100),
+        dict(_fill(100, 0, 111, 10 * 10**6, 20 * 10**6), log_index=110),
+        dict(_fill(100, 111, 0, 100 * 10**6, 58 * 10**6),
+             maker=taker, taker=exchange, log_index=120),
+    ]
+    fills_dir = tmp_path / "data" / "onchain_fills"
+    fills_dir.mkdir(parents=True)
+    _write_fake_slice(fills_dir, fills)
+    monkeypatch.chdir(tmp_path)
+
+    class StubRPC:
+        def __init__(self, _url): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def block_timestamp(self, _block): return 1_772_236_800
+
+    monkeypatch.setattr(panel, "PolygonRpcClient", StubRPC)
+    actual = panel._load_panel_onchain(["111"], "fixture")
+    assert actual.height == 1
+    row = actual.row(0, named=True)
+    assert row["token_id"] == "111"
+    assert row["sign"] == -1
+    assert row["size"] == 100.0
+    assert abs(row["price"] - 0.58) < 1e-9

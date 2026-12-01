@@ -21,7 +21,7 @@ import polars as pl
 from polydata.measures.effective import effective_spread, realized_spread
 from polydata.measures.impact import amihud_illiquidity, kyle_lambda
 from polydata.measures.spread_est import abdi_ranaldo_spread, roll_implied_spread
-from polydata.onchain.join import aggregate_onchain_df
+from polydata.onchain.join import aggregate_onchain_df, load_onchain_token_fills
 from polydata.onchain.rpc import PolygonRpcClient
 from polydata.onchain.token_map import load_token_map
 from polydata.paths import parquet_files
@@ -59,15 +59,8 @@ def _load_onchain_all(yes_tokens: list[str], rpc_url: str) -> pl.DataFrame:
     """Single streaming-scan load for all wanted tokens. Returns aggregated
     trades with block_ts attached; caller filters per market."""
     files = sorted(Path("data/onchain_fills").glob("order_filled_*.parquet"))
-    raw = (
-        pl.scan_parquet(files)
-        .filter(
-            pl.col("maker_asset_id").is_in(yes_tokens)
-            | pl.col("taker_asset_id").is_in(yes_tokens)
-        )
-        .collect(engine="streaming")
-    )
-    agg = aggregate_onchain_df(raw)
+    raw = load_onchain_token_fills(files, yes_tokens)
+    agg = aggregate_onchain_df(raw).filter(pl.col("token_id").is_in(yes_tokens))
     anchor_block_raw = agg["block_number"].min()
     assert anchor_block_raw is not None
     anchor_block = int(anchor_block_raw)  # type: ignore[arg-type]
