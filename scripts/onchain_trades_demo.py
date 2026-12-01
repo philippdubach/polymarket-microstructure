@@ -19,7 +19,7 @@ from pathlib import Path
 
 import polars as pl
 
-from polydata.onchain.join import aggregate_onchain_df
+from polydata.onchain.join import aggregate_onchain_df, load_onchain_token_fills
 from polydata.onchain.rpc import PolygonRpcClient
 from polydata.onchain.token_map import load_token_map
 
@@ -59,17 +59,10 @@ def main() -> int:
     files = sorted(Path("data/onchain_fills").glob("order_filled_*.parquet"))
     print(f"\nscanning {len(files)} onchain parquet files, filtering to "
           f"{len(wanted_tokens)} tokens…")
-    raw = (
-        pl.scan_parquet(files)
-        .filter(
-            pl.col("maker_asset_id").is_in(list(wanted_tokens))
-            | pl.col("taker_asset_id").is_in(list(wanted_tokens))
-        )
-        .collect(engine="streaming")
-    )
+    raw = load_onchain_token_fills(files, list(wanted_tokens))
     print(f"raw fills for wanted tokens: {raw.height:,}")
 
-    agg = aggregate_onchain_df(raw)
+    agg = aggregate_onchain_df(raw).filter(pl.col("token_id").is_in(list(wanted_tokens)))
     print(f"aggregated (bucketed) trades: {agg.height:,}")
 
     anchor_block_raw = agg["block_number"].min()

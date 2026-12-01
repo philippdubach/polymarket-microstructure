@@ -1,16 +1,8 @@
 """Authoritative on-chain trade stream for Polymarket.
 
-Decodes scraped OrderFilled events into a canonical trade record with
-authoritative aggressor sign. No inference required — `sign` is derived
-directly from which side posted USDC (assetId == 0):
-
-    takerAssetId == 0 → taker posted USDC → taker is BUYER → sign = +1
-    makerAssetId == 0 → maker posted USDC → taker is SELLER → sign = -1
-
-This replaces the orderbook-only STRICT/LOOSE inference used in Plan 2b,
-which had a 57% sign-agreement problem (documented in CLAUDE.md,
-2026-04-21). For any trade-direction-dependent measure (effective spread,
-Kyle's λ, Amihud), use this module's output, not the inferred stream.
+Decodes V1 maker executions in the aggressive order's token and direction,
+with the exchange's OrderFilled summary identifying the active order. For
+mint/merge legs the price is projected from the complementary token.
 """
 from __future__ import annotations
 
@@ -49,7 +41,11 @@ class OnchainTrade:
     taker: str
 
 
-from polydata.onchain.join import aggregate_onchain_df  # noqa: E402
+from polydata.onchain.join import (  # noqa: E402
+    V1_EXCHANGES,
+    aggregate_onchain_df,
+    load_onchain_token_fills,
+)
 from polydata.onchain.rpc import PolygonRpcClient  # noqa: E402
 
 
@@ -76,8 +72,8 @@ def load_onchain_trades(
 ) -> pl.DataFrame:
     """Load authoritative on-chain trades for a single market.
 
-    Filters scraped OrderFilled parquets to the specified YES/NO token ids,
-    decodes + aggregates via `aggregate_onchain_df`, attaches block
+    Loads complete transactions, decodes/aggregates with `aggregate_onchain_df`,
+    selects the specified YES/NO active tokens, and attaches block
     timestamps via linear interpolation (one RPC call).
 
     Returns a DataFrame matching ONCHAIN_TRADE_SCHEMA.
@@ -86,7 +82,6 @@ def load_onchain_trades(
     if not files:
         return pl.DataFrame(schema=ONCHAIN_TRADE_SCHEMA)
 
-    raw = pl.concat([pl.read_parquet(f) for f in files])
     wanted_tokens: list[str] = []
     if yes_token_id:
         wanted_tokens.append(yes_token_id)
@@ -95,7 +90,7 @@ def load_onchain_trades(
     if not wanted_tokens:
         return pl.DataFrame(schema=ONCHAIN_TRADE_SCHEMA)
 
-    # aggregate_onchain_df already handles the USDC-sign decode.
+    raw = load_onchain_token_fills(files, wanted_tokens)
     agg = aggregate_onchain_df(raw)
     agg = agg.filter(pl.col("token_id").is_in(wanted_tokens))
     if agg.height == 0:
@@ -109,10 +104,13 @@ def load_onchain_trades(
     if t_end is not None:
         agg = agg.filter(pl.col("t") < t_end)
 
-    # Carry maker/taker through from raw (first within each bucket).
-    pre = raw.select([
-        "block_number", "tx_hash", "maker", "taker",
-    ]).unique(subset=["block_number", "tx_hash"])
+    # Carry representative participant fields from the first execution in the tx.
+    pre = (
+        raw.filter(~pl.col("taker").str.to_lowercase().is_in(V1_EXCHANGES))
+        .sort("log_index")
+        .select("block_number", "tx_hash", "maker", "taker")
+        .unique(subset=["block_number", "tx_hash"], keep="first")
+    )
     agg = agg.join(pre, on=["block_number", "tx_hash"], how="left")
 
     return agg.with_columns(
